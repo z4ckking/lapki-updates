@@ -1,0 +1,60 @@
+name: Publish Android update
+on:
+  push:
+    branches: ['publish/v*']
+permissions:
+  contents: write
+concurrency:
+  group: android-release
+  cancel-in-progress: false
+jobs:
+  publish:
+    if: github.event.created && !github.event.deleted
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Authenticate package and publish a new version
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=${GITHUB_REF_NAME#publish/v}
+          [[ "$version" =~ ^[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,4}$ ]]
+          file="Lapki-$version.apk"
+          [[ -f "$file" && ! -L "$file" ]]
+          tools="$ANDROID_HOME/build-tools/34.0.0"
+          "$tools/apksigner" verify --print-certs "$file" > "$RUNNER_TEMP/signature"
+          grep -Fx 'Signer #1 certificate SHA-256 digest: 3e4312a3d9932da3922cd6a75d487af4338c629f8e8a22aa9ec42335a782c40e' "$RUNNER_TEMP/signature"
+          "$tools/aapt" dump badging "$file" > "$RUNNER_TEMP/package"
+          header=$(head -n1 "$RUNNER_TEMP/package")
+          [[ "$header" == "package: name='org.lapki.godot' "* && "$header" == *" versionName='$version'"* ]]
+          code=$(sed -n "s/^package: .*versionCode='\\([0-9]*\\)'.*/\\1/p" "$RUNNER_TEMP/package")
+          [[ "$code" =~ ^[1-9][0-9]*$ ]]
+          sha=$(sha256sum "$file" | cut -d' ' -f1)
+          jq -n --arg version "$version" --argjson code "$code" --arg file "$file" \
+            --argjson bytes "$(stat -c%s "$file")" --arg sha256 "$sha" \
+            '{version:$version,code:$code,file:$file,bytes:$bytes,sha256:$sha256}' > latest.json
+          releases=$(gh api "repos/$GH_REPO/releases" --jq '[.[]|select(.draft==false and .prerelease==false)] | length')
+          if (( releases > 0 )); then
+            previous=$(gh release download --pattern latest.json --output - | jq -er '.code')
+            [[ "$previous" =~ ^[1-9][0-9]*$ && "$code" -gt "$previous" ]]
+          fi
+          gh release create "v$version" "$file" latest.json --target main --latest \
+            --title "Лапки $version" --notes "Скачайте $file и установите поверх игры. Удалять предыдущую версию не нужно."
+      - name: Test anonymous download and remove this staging branch
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="https://github.com/$GH_REPO/releases"
+          fetch() { curl -fsSL --proto '=https' --proto-redir '=https' --retry 5 --retry-all-errors "$1"; }
+          file=$(jq -r .file latest.json)
+          version=$(jq -r .version latest.json)
+          fetch "$root/latest/download/latest.json" | cmp latest.json -
+          fetch "$root/download/v$version/$file" | cmp "$file" -
+          [[ "$(gh api "repos/$GH_REPO/git/ref/heads/$GITHUB_REF_NAME" --jq '.object.sha')" == "$GITHUB_SHA" ]]
+          gh api -X DELETE "repos/$GH_REPO/git/refs/heads/$GITHUB_REF_NAME"
